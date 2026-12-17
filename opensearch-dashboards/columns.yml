@@ -1,54 +1,24 @@
 global:
   default_columns:
     - source_type
-    - title
-    - description
-    - host_ip
-    - host_name
-    - dlq.orig_index
-    - dlq.summary
-    - dlq.error_field
 
 types:
   evtxjson:
     default_columns:
-      - Event.System.Computer
-      - Event.System.Channel
-      - "Event.System.Provider.#attributes.Name"
-      - Event.System.Provider
-      - Event.System.EventID
   hayabusajson:
     default_columns:
-      - Computer
-      - Level
-      - RuleTitle
   mftjson:
     default_columns:
-      - File_Name
-      - Parent_Dir
-      - Full_Path
-      - path
-      - is_deleted
-      - is_dir
-      - entry_type
   plasojson:
     default_columns:
-      - parser
   json-arrayjson:
     default_columns:
   dissect-evtxjson:
     default_columns:
   nginxjson:
     default_columns:
-      - request_method
-      - request_path
-      - source.ip
-      - source.geo.country_name
   cloudtrailjson:
     default_columns:
-      - eventName
-      - userIdentity.accessKeyId
-      - resources.ARN
   json-passthroughjson:
     default_columns:
   csvjson:
@@ -57,6 +27,6 @@ types:
     default_columns:
   security-analytics-findings:
     default_columns:
-      - rules.name
-      - findings.severity
-      - rules.tags
+  iisjson:
+    default_columns:
+

@@ -11,6 +11,9 @@ from fastapi.responses import JSONResponse
 from datetime import datetime, timezone
 from urllib.parse import quote
 import ctypes.util
+import errno
+import fcntl
+import tempfile
 import asyncio
 import aiosqlite
 import subprocess
@@ -1194,12 +1197,231 @@ def _upload_item_chunk_meta_path(upload_id: str, item_id: str) -> str:
     return os.path.join(_upload_item_chunk_dir(upload_id, item_id), "item_meta.json")
 
 
+# Upload capacity is based on usable space on the filesystem doing the write.
+# No fixed file-size ceiling or reserved amount is imposed here.
+def _upload_existing_parent(path: str) -> str:
+    current = os.path.abspath(path)
+    while not os.path.exists(current):
+        parent = os.path.dirname(current)
+        if parent == current:
+            raise OSError(errno.ENOENT, "Upload filesystem is unavailable")
+        current = parent
+    return current
+
+
+def _upload_require_space(path_or_fd, needed: int, purpose: str = "upload staging") -> int:
+    if needed < 0:
+        raise ValueError("Invalid upload size")
+    fs = os.fstatvfs(path_or_fd) if isinstance(path_or_fd, int) else os.statvfs(_upload_existing_parent(path_or_fd))
+    block = fs.f_frsize or fs.f_bsize
+    if block <= 0:
+        raise OSError(errno.EIO, "Cannot determine the upload filesystem block size")
+    available = int(fs.f_bavail) * block
+    rounded = ((needed + block - 1) // block) * block
+    if rounded > available or (fs.f_files and not fs.f_favail):
+        raise HTTPException(status_code=507, detail=(
+            f"Insufficient disk space for {purpose}: {rounded:,} bytes required; "
+            f"{available:,} bytes currently available. Free space and retry."))
+    return available
+
+
+def _upload_storage_error(error: OSError):
+    if error.errno in {errno.ENOSPC, errno.EDQUOT}:
+        raise HTTPException(status_code=507, detail="Upload stopped because the destination filesystem has no usable space left. Free space and retry.") from error
+    raise error
+
+
+def _upload_write_checked(fd: int, data: bytes) -> None:
+    offset = os.lseek(fd, 0, os.SEEK_CUR)
+    _upload_require_space(fd, len(data))
+    if hasattr(os, "posix_fallocate") and data:
+        try:
+            os.posix_fallocate(fd, offset, len(data))
+        except OSError as error:
+            if error.errno not in {errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL}:
+                _upload_storage_error(error)
+    remaining = memoryview(data)
+    while remaining:
+        try:
+            written = os.write(fd, remaining)
+        except InterruptedError:
+            continue
+        if written <= 0:
+            raise OSError(errno.EIO, "Incomplete upload write")
+        remaining = remaining[written:]
+
+
+def _upload_assembly_space(upload_id: str, item_id: str, item: dict) -> int:
+    # Caller holds the item-directory lock, so a live worker cannot be using
+    # this private partial. A killed assembler's copy can be removed on retry.
+    partial = os.path.join(_upload_item_chunk_dir(upload_id, item_id), ".assembled-partial")
+    try:
+        os.unlink(partial)
+    except FileNotFoundError:
+        pass
+    size = int(item.get("total_size_bytes", -1))
+    relative = _upload_relative_path(upload_id, str(item.get("relative_path") or ""))
+    destination = os.path.join(_upload_session_assembled_dir(upload_id), relative)
+    try:
+        info = os.stat(destination, follow_symlinks=False)
+    except FileNotFoundError:
+        return size
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise HTTPException(status_code=409, detail="The staged destination conflicts with this upload; it has been preserved.")
+    # The native worker compares this complete file with the retained chunks
+    # before it accepts it. That comparison needs no additional full copy.
+    return 0
+
+
+def _upload_capacity(upload_id: str, size_bytes: int, item_id: str = "") -> dict:
+    if size_bytes < 0 or size_bytes > 9223372036854775807:
+        raise ValueError("total_size_bytes must be a nonnegative 64-bit integer")
+    received_bytes = 0
+    assembly_bytes = size_bytes
+    if item_id:
+        if not re.fullmatch(r"item_[A-Za-z0-9_]+", item_id):
+            raise ValueError("Invalid upload item")
+        with _upload_item_lock(upload_id, item_id):
+            with open(_upload_item_chunk_meta_path(upload_id, item_id), encoding="utf-8") as stream:
+                item = json.load(stream)
+            if int(item.get("total_size_bytes", -1)) != size_bytes:
+                raise ValueError("Upload size does not match the resumable item")
+            if item.get("status") == "completed":
+                return {"ok": True, "required_bytes": 0, "available_bytes": _upload_require_space(UPLOADS_ROOT, 0)}
+            for chunk in set(item.get("received_chunks", [])):
+                if not isinstance(chunk, int) or not 0 <= chunk < int(item.get("total_chunks", 0)):
+                    raise ValueError("Invalid received chunk metadata")
+                path = os.path.join(_upload_item_chunk_dir(upload_id, item_id), f"chunk_{chunk:06d}")
+                info = os.stat(path, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode):
+                    raise ValueError("Upload chunk is not a regular file")
+                received_bytes += info.st_size
+            assembly_bytes = _upload_assembly_space(upload_id, item_id, item)
+            if received_bytes > size_bytes:
+                raise ValueError("Received chunks exceed the declared file size")
+    # A complete chunk set and its assembled output coexist. For a fresh
+    # direct multipart upload, its spooled body and staged file also coexist.
+    required = size_bytes - received_bytes + assembly_bytes
+    available = _upload_require_space(UPLOADS_ROOT, required, "the file and its temporary upload/assembly copy")
+    return {"ok": True, "required_bytes": required, "available_bytes": available}
+
+
+async def _upload_store_body(upload_file: UploadFile, destination: str, temporary_dir: str, max_bytes: Optional[int] = None) -> tuple:
+    temporary = None
+    fd = -1
+    size = 0
+    digest = hashlib.sha256()
+    try:
+        os.makedirs(os.path.dirname(destination), exist_ok=True)
+        os.makedirs(temporary_dir, exist_ok=True)
+        expected = getattr(upload_file, "size", None)
+        if expected is not None:
+            _upload_require_space(os.path.dirname(destination), int(expected))
+        fd, temporary = tempfile.mkstemp(prefix=".incoming-", dir=temporary_dir)
+        os.fchmod(fd, 0o644)
+        while True:
+            chunk = await upload_file.read(65536)
+            if not chunk:
+                break
+            if max_bytes is not None and size + len(chunk) > max_bytes:
+                raise ValueError("Received chunks exceed the declared file size")
+            _upload_write_checked(fd, chunk)
+            digest.update(chunk)
+            size += len(chunk)
+        if expected is not None and size != expected:
+            raise ValueError("Upload byte count does not match the received file size")
+        os.fsync(fd)
+        os.close(fd); fd = -1
+        os.replace(temporary, destination)
+        temporary = None
+        return size, digest.hexdigest()
+    except OSError as error:
+        _upload_storage_error(error)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
+        await upload_file.close()
+
+
+class UploadCapacityMiddleware:
+    """Authorize before capacity checks and multipart spooling; monitor body blocks."""
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        path = scope.get("path", "")
+        upload_body = re.search(r"/v1/uploads/([^/]+)/(?:items|items/([^/]+)/chunks)$", path)
+        if scope.get("type") != "http" or scope.get("method") != "POST" or not upload_body:
+            return await self.app(scope, receive, send)
+        # Endpoint handlers retain their existing checks. This early guard is
+        # needed because middleware executes before FastAPI parses the body or
+        # invokes those handlers. It must not disclose capacity to a non-owner.
+        _, user, response = await asyncio.to_thread(_require_auth, Request(scope))
+        if response is not None:
+            return await response(scope, receive, send)
+        headers = dict(scope.get("headers", []))
+        try:
+            upload_id, item_id = upload_body.groups()
+            if not re.fullmatch(r"upl_[A-Za-z0-9_]+", upload_id):
+                raise HTTPException(status_code=400, detail="Invalid upload session")
+            if item_id is not None and not re.fullmatch(r"item_[A-Za-z0-9_]+", item_id):
+                raise HTTPException(status_code=400, detail="Invalid upload item")
+            try:
+                meta = _load_upload_session_meta(upload_id)
+            except FileNotFoundError:
+                raise HTTPException(status_code=404, detail="Upload session not found")
+            except (OSError, ValueError):
+                raise HTTPException(status_code=500, detail="Failed to read upload session metadata")
+            if meta.get("created_by") != user:
+                raise HTTPException(status_code=403, detail="Upload session does not belong to the current user")
+            if (meta.get("status") or "").strip().lower() not in {"pending", "uploading", "staged"}:
+                raise HTTPException(status_code=409, detail="This upload session is no longer writable")
+            if item_id is not None and not os.path.isfile(_upload_item_chunk_meta_path(upload_id, item_id)):
+                raise HTTPException(status_code=404, detail="Chunked upload item not found")
+            length_text = headers.get(b"content-length")
+            if length_text is not None:
+                length = int(length_text)
+                if length < 0:
+                    raise ValueError("Invalid Content-Length")
+                _upload_require_space(UPLOADS_ROOT, length * 2, "receiving and staging this upload request")
+                _upload_require_space(tempfile.gettempdir(), length, "temporary request buffering")
+        except (HTTPException, ValueError, OSError) as error:
+            status = error.status_code if isinstance(error, HTTPException) else 400 if isinstance(error, ValueError) else 507
+            detail = error.detail if isinstance(error, HTTPException) else str(error)
+            return await JSONResponse({"detail": detail}, status_code=status)(scope, receive, send)
+        async def checked_receive():
+            message = await receive()
+            if message.get("type") == "http.request" and message.get("body"):
+                _upload_require_space(tempfile.gettempdir(), len(message["body"]), "temporary request buffering")
+            return message
+        await self.app(scope, checked_receive, send)
+
+
+app.add_middleware(UploadCapacityMiddleware)
+
+
 def _write_json_atomic(path: str, payload: dict) -> None:
-    tmp_path = f"{path}.tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, indent=2, sort_keys=False)
-        f.write("\n")
-    os.replace(tmp_path, path)
+    data = (json.dumps(payload, indent=2, sort_keys=False) + "\n").encode("utf-8")
+    fd, temporary = tempfile.mkstemp(prefix=".meta-", dir=os.path.dirname(path))
+    try:
+        mode = stat.S_IMODE(os.stat(path).st_mode) if os.path.exists(path) else 0o644
+        os.fchmod(fd, mode)
+        _upload_write_checked(fd, data)
+        os.fsync(fd)
+        os.close(fd); fd = -1
+        os.replace(temporary, path)
+    except OSError as error:
+        _upload_storage_error(error)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _create_upload_session_meta(
@@ -1347,6 +1569,7 @@ def _init_chunked_upload_item(
 
     if total_size_bytes < 0:
         raise ValueError("total_size_bytes must be zero or greater")
+    _upload_capacity(upload_id, total_size_bytes)
 
     item_id = f"item_{uuid.uuid4().hex[:12]}"
     item_dir = _upload_item_chunk_dir(upload_id, item_id)
@@ -1367,6 +1590,19 @@ def _init_chunked_upload_item(
     _write_json_atomic(_upload_item_chunk_meta_path(upload_id, item_id), item_meta)
     return item_meta
 
+@contextmanager
+def _upload_item_lock(upload_id: str, item_id: str):
+    fd = os.open(_upload_item_chunk_dir(upload_id, item_id), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise HTTPException(status_code=409, detail="This upload item is busy; retry after its current operation completes.")
+        yield
+    finally:
+        os.close(fd)
+
+
 async def _stage_upload_chunk(
     upload_id: str,
     item_id: str,
@@ -1381,107 +1617,44 @@ async def _stage_upload_chunk(
     if not os.path.isfile(item_meta_path):
         raise FileNotFoundError("Chunked upload item not found")
 
-    with open(item_meta_path, "r", encoding="utf-8") as f:
-        item_meta = json.load(f)
+    with _upload_item_lock(upload_id, item_id):
+        with open(item_meta_path, "r", encoding="utf-8") as f:
+            item_meta = json.load(f)
 
-    total_chunks = int(item_meta.get("total_chunks", 0))
-    if chunk_index >= total_chunks:
-        raise ValueError("chunk_index is out of range")
+        total_chunks = int(item_meta.get("total_chunks", 0))
+        if chunk_index >= total_chunks:
+            raise ValueError("chunk_index is out of range")
 
-    item_dir = _upload_item_chunk_dir(upload_id, item_id)
-    chunk_path = os.path.join(item_dir, f"chunk_{chunk_index:06d}")
+        item_dir = _upload_item_chunk_dir(upload_id, item_id)
+        chunk_path = os.path.join(item_dir, f"chunk_{chunk_index:06d}")
 
-    size_bytes = 0
-    try:
-        with open(chunk_path, "wb") as out:
-            while True:
-                chunk = await upload_file.read(1024 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                size_bytes += len(chunk)
-    finally:
-        await upload_file.close()
+        if item_meta.get("status") == "completed":
+            await upload_file.close()
+            raise HTTPException(status_code=409, detail="This file is already assembled; refresh its upload status.")
+        received_bytes = 0
+        for index in set(item_meta.get("received_chunks", [])):
+            if index != chunk_index:
+                received_bytes += os.stat(os.path.join(item_dir, f"chunk_{int(index):06d}"), follow_symlinks=False).st_size
+        remaining = int(item_meta.get("total_size_bytes", 0)) - received_bytes
+        if remaining < 0:
+            raise ValueError("Received chunks exceed the declared file size")
+        size_bytes, _ = await _upload_store_body(upload_file, chunk_path, item_dir, remaining)
 
-    received = set(int(x) for x in item_meta.get("received_chunks", []))
-    received.add(int(chunk_index))
-    item_meta["received_chunks"] = sorted(received)
-    item_meta["status"] = "uploading"
-    item_meta["updated_at"] = _utc_now_iso()
+        received = set(int(x) for x in item_meta.get("received_chunks", []))
+        received.add(int(chunk_index))
+        item_meta["received_chunks"] = sorted(received)
+        item_meta["status"] = "uploading"
+        item_meta["updated_at"] = _utc_now_iso()
 
-    _write_json_atomic(item_meta_path, item_meta)
+        _write_json_atomic(item_meta_path, item_meta)
 
-    return {
-        "item_id": item_id,
-        "chunk_index": chunk_index,
-        "chunk_size_bytes": size_bytes,
-        "received_chunks": item_meta["received_chunks"],
-        "total_chunks": total_chunks,
-    }
-
-def _complete_chunked_upload_item(upload_id: str, item_id: str, meta: dict) -> dict:
-    item_meta_path = _upload_item_chunk_meta_path(upload_id, item_id)
-    if not os.path.isfile(item_meta_path):
-        raise FileNotFoundError("Chunked upload item not found")
-
-    with open(item_meta_path, "r", encoding="utf-8") as f:
-        item_meta = json.load(f)
-
-    relative_path = item_meta.get("relative_path") or ""
-    source = item_meta.get("source") or "file-picker"
-    total_chunks = int(item_meta.get("total_chunks", 0))
-    received_chunks = [int(x) for x in item_meta.get("received_chunks", [])]
-
-    missing = [i for i in range(total_chunks) if i not in set(received_chunks)]
-    if missing:
-        raise ValueError(f"Missing chunks: {missing[:10]}{'...' if len(missing) > 10 else ''}")
-
-    assembled_root = _upload_session_assembled_dir(upload_id)
-    dest_path = os.path.join(assembled_root, relative_path)
-    dest_dir = os.path.dirname(dest_path)
-    os.makedirs(dest_dir, exist_ok=True)
-
-    size_bytes = 0
-    sha256 = hashlib.sha256()
-    item_dir = _upload_item_chunk_dir(upload_id, item_id)
-
-    with open(dest_path, "wb") as out:
-        for i in range(total_chunks):
-            chunk_path = os.path.join(item_dir, f"chunk_{i:06d}")
-            with open(chunk_path, "rb") as chunk_file:
-                while True:
-                    buf = chunk_file.read(1024 * 1024)
-                    if not buf:
-                        break
-                    out.write(buf)
-                    sha256.update(buf)
-                    size_bytes += len(buf)
-
-    final_sha256 = sha256.hexdigest()
-
-    _append_upload_session_item(
-        meta,
-        relative_path=relative_path,
-        size_bytes=size_bytes,
-        source=source,
-        sha256=final_sha256,
-    )
-    _save_upload_session_meta(upload_id, meta)
-
-    item_meta["status"] = "completed"
-    item_meta["assembled_size_bytes"] = size_bytes
-    item_meta["assembled_sha256"] = final_sha256
-    item_meta["updated_at"] = _utc_now_iso()
-    _write_json_atomic(item_meta_path, item_meta)
-
-    return {
-        "item_id": item_id,
-        "relative_path": relative_path,
-        "size_bytes": size_bytes,
-        "source": source,
-        "sha256": final_sha256,
-    }
-
+        return {
+            "item_id": item_id,
+            "chunk_index": chunk_index,
+            "chunk_size_bytes": size_bytes,
+            "received_chunks": item_meta["received_chunks"],
+            "total_chunks": total_chunks,
+        }
 
 async def _stage_upload_file(
     upload_id: str,
@@ -1498,26 +1671,13 @@ async def _stage_upload_file(
 
     os.makedirs(dest_dir, exist_ok=True)
 
-    size_bytes = 0
-    sha256 = hashlib.sha256()
-
-    try:
-        with open(dest_path, "wb") as out:
-            while True:
-                chunk = await upload_file.read(1024 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                sha256.update(chunk)
-                size_bytes += len(chunk)
-    finally:
-        await upload_file.close()
-
+    size_bytes, digest = await _upload_store_body(
+        upload_file, dest_path, os.path.join(_upload_session_dir(upload_id), "incoming"))
     return {
         "relative_path": normalized,
         "size_bytes": size_bytes,
         "source": source,
-        "sha256": sha256.hexdigest(),
+        "sha256": digest,
     }
 
 @app.on_event("startup")
@@ -7389,6 +7549,8 @@ async def api_upload_session_start(
             folder_name=payload.folder_name,
             expected_files=expected_files,
         )
+    except HTTPException:
+        raise
     except FileExistsError:
         raise HTTPException(status_code=409, detail="Upload session already exists")
     except Exception as e:
@@ -7400,6 +7562,32 @@ async def api_upload_session_start(
         status=meta["status"],
         meta=meta,
     )
+
+@api_v1.post("/uploads/{upload_id}/capacity")
+async def api_upload_capacity(upload_id: str, req: Request, payload: dict):
+    _, user, resp = _require_auth(req)
+    if resp:
+        return resp
+    if not re.fullmatch(r"upl_[A-Za-z0-9_]+", upload_id):
+        raise HTTPException(status_code=400, detail="Invalid upload session")
+    try:
+        meta = _load_upload_session_meta(upload_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Upload session not found")
+    if meta.get("created_by") != user:
+        raise HTTPException(status_code=403, detail="Upload session does not belong to the current user")
+    if meta.get("status") not in {"pending", "uploading", "staged"}:
+        raise HTTPException(status_code=409, detail="This upload session is no longer writable")
+    try:
+        size = payload.get("total_size_bytes")
+        if not isinstance(size, int) or isinstance(size, bool):
+            raise ValueError("total_size_bytes must be an integer")
+        return _upload_capacity(upload_id, size, str(payload.get("item_id") or ""))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Resumable upload item or chunk is missing")
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error))
+
 
 @api_v1.post("/uploads/{upload_id}/items")
 async def api_upload_session_add_item(
@@ -7444,6 +7632,8 @@ async def api_upload_session_add_item(
         )
 
         _save_upload_session_meta(upload_id, meta)
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -7603,6 +7793,8 @@ async def api_upload_session_init_chunked_item(
             total_chunks=int(payload.get("total_chunks") or 0),
             total_size_bytes=int(payload.get("total_size_bytes") or 0),
         )
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except FileExistsError:
@@ -7915,6 +8107,8 @@ async def api_upload_session_add_chunk(
         )
     except FileNotFoundError:
         raise HTTPException(status_code=404, detail="Chunked upload item not found")
+    except HTTPException:
+        raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
@@ -8014,15 +8208,18 @@ async def api_upload_session_complete_chunked_item(
     if not os.path.isfile(item_meta_path):
         raise HTTPException(status_code=404, detail="Chunked upload item not found")
 
-    try:
-        with open(item_meta_path, "r", encoding="utf-8") as f:
-            item_meta = json.load(f)
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to read chunked upload item metadata: {e}")
+    with _upload_item_lock(upload_id, item_id):
+        try:
+            with open(item_meta_path, "r", encoding="utf-8") as f:
+                item_meta = json.load(f)
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Failed to read chunked upload item metadata: {e}")
 
-    item_meta["status"] = "assembling"
-    item_meta["updated_at"] = _utc_now_iso()
-    _write_json_atomic(item_meta_path, item_meta)
+        if item_meta.get("status") != "completed":
+            _upload_require_space(UPLOADS_ROOT, _upload_assembly_space(upload_id, item_id, item_meta), "assembling the uploaded file")
+            item_meta["status"] = "assembling"
+            item_meta["updated_at"] = _utc_now_iso()
+            _write_json_atomic(item_meta_path, item_meta)
 
     payload = {
         "upload_id": upload_id,

@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-18
+
+### v0.10.6
+
+- Publish extracted archive folders into the inbox for normal parser routing.
+- Use libarchive and zlib for monitored native archive extraction.
+- Check available filesystem space during upload, extraction and assembly.
+- Improve temporary-file cleanup, resumable uploads and storage-error handling.
+- Authenticate upload requests and enforce ownership before capacity checks
+  and multipart body processing.
+- Add UI capacity checks and stop automatic retries on insufficient space.
+- Include archive dependencies in both installation scripts and the build.
+- Removed default columns for default data-views so exported events are cleaner.
+
 ## 2026-12-17
 
 ### v0.10.5

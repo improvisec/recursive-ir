@@ -141,7 +141,7 @@ section "Install base dependencies (fresh Ubuntu safe)"
 apt-get update
 apt-get install -y \
   openssl curl gnupg2 lsb-release ca-certificates apt-transport-https \
-  tar wget
+  tar wget libarchive-dev zlib1g-dev
 
 require_cmd systemctl
 require_cmd curl
