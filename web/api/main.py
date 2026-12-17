@@ -26,6 +26,9 @@ import json
 import uuid
 import os
 import re
+import posixpath
+import stat
+from contextlib import contextmanager
 
 app = FastAPI()
 api_v1 = APIRouter(prefix="/v1")
@@ -50,6 +53,7 @@ JOBS_ROOT = os.getenv("JOBS_ROOT", os.path.join(WEB_DATA_ROOT, "jobs"))
 UPLOADS_ROOT = os.getenv("UPLOADS_ROOT", os.path.join(WEB_DATA_ROOT, "uploads"))
 DB_PATH = os.getenv("JOBS_DB", os.path.join(JOBS_ROOT, "jobs.db"))
 DB_TIMEOUT_SECONDS = float(os.getenv("JOBS_DB_TIMEOUT_SECONDS", "30"))
+EVIDENCE_ROOT = os.getenv("EVIDENCE_ROOT", "/mnt/recursive-ir")
 
 # OpenSearch for server-side truth (case_id derivation)
 # Expect these to be provided to the container environment.
@@ -1207,6 +1211,9 @@ def _create_upload_session_meta(
     preserve_folder_structure: bool,
     verify_sha256: bool,
     chunk_large_files: bool,
+    folder_mode: str = "contents",
+    folder_name: str = "",
+    expected_files: Optional[List[dict]] = None,
 ) -> dict:
     upload_id = f"upl_{int(time.time())}_{uuid.uuid4().hex[:12]}"
     created_at = _utc_now_iso()
@@ -1228,6 +1235,9 @@ def _create_upload_session_meta(
         "updated_at": created_at,
         "status": "pending",
         "selection_mode": selection_mode,
+        "folder_mode": folder_mode,
+        "folder_name": folder_name,
+        "expected_files": expected_files or [],
         "item_count": 0,
         "total_bytes": 0,
         "preserve_folder_structure": preserve_folder_structure,
@@ -1305,6 +1315,23 @@ def _append_upload_session_item(
     return item
 
 
+def _upload_relative_path(upload_id: str, value: str) -> str:
+    value = (value or "").replace("\\", "/")
+    if (not value or value.startswith("/") or ".." in value.split("/")
+        or any(ord(c) < 32 or ord(c) == 127 for c in value)
+        or len(value.encode("utf-8")) > 4095):
+        raise ValueError("relative_path is invalid")
+    normalized = posixpath.normpath(value)
+    if normalized in {".", ".."}:
+        raise ValueError("relative_path is invalid")
+    meta = _load_upload_session_meta(upload_id)
+    if meta.get("folder_mode") == "bundle":
+        expected = {item["relative_path"] for item in meta.get("expected_files", [])}
+        if normalized not in expected:
+            raise ValueError("This file is not part of the selected bundle folder")
+    return normalized
+
+
 def _init_chunked_upload_item(
     upload_id: str,
     *,
@@ -1313,13 +1340,7 @@ def _init_chunked_upload_item(
     total_chunks: int,
     total_size_bytes: int,
 ) -> dict:
-    safe_relative_path = (relative_path or "").replace("\\", "/").lstrip("/").strip()
-    if not safe_relative_path:
-        raise ValueError("relative_path is required")
-
-    normalized = os.path.normpath(safe_relative_path).replace("\\", "/")
-    if normalized == "." or normalized.startswith("../") or "/../" in normalized:
-        raise ValueError("relative_path is invalid")
+    normalized = _upload_relative_path(upload_id, relative_path)
 
     if total_chunks <= 0:
         raise ValueError("total_chunks must be greater than 0")
@@ -1469,13 +1490,7 @@ async def _stage_upload_file(
     relative_path: str,
     source: str,
 ) -> dict:
-    safe_relative_path = (relative_path or "").replace("\\", "/").lstrip("/").strip()
-    if not safe_relative_path:
-        raise ValueError("relative_path is required")
-
-    normalized = os.path.normpath(safe_relative_path).replace("\\", "/")
-    if normalized == "." or normalized.startswith("../") or "/../" in normalized:
-        raise ValueError("relative_path is invalid")
+    normalized = _upload_relative_path(upload_id, relative_path)
 
     assembled_root = _upload_session_assembled_dir(upload_id)
     dest_path = os.path.join(assembled_root, normalized)
@@ -1581,6 +1596,7 @@ async def _init_db():
         await db.execute("CREATE INDEX IF NOT EXISTS idx_bulk_batches_created_by ON bulk_batches(created_by);")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_bulk_batches_case_id ON bulk_batches(case_id);")
 
+        await _ensure_directory_parse_schema(db)
         await db.commit()
 # -------------------------
 # Debug endpoints (kept)
@@ -3820,15 +3836,21 @@ class SearchStatsSubmit(BaseModel):
 
 class CaseNewRequest(BaseModel):
     org_name: str
+    organization_country: str
+    organization_state: str | None = None
+    organization_city: str | None = None
     title: str
-    description: str
+    incident_context: Dict[str, Any] | None = None
     timezones: list[str] = Field(default_factory=list)
 
 class CaseUpdateRequest(BaseModel):
     case_id: str
     org_name: str | None = None
+    organization_country: str | None = None
+    organization_state: str | None = None
+    organization_city: str | None = None
     title: str | None = None
-    description: str | None = None
+    incident_context: Dict[str, Any] | None = None
     status: str | None = None
     timezones: list[str] | None = None
 
@@ -3963,6 +3985,12 @@ def _write_user_password_secret(password: str) -> str:
 
     return secret_id
 
+class UploadExpectedFile(BaseModel):
+    relative_path: str = Field(min_length=1, max_length=4095)
+    size_bytes: int = Field(ge=0)
+    last_modified: int = Field(default=0, ge=0)
+
+
 class UploadSessionStartRequest(BaseModel):
     case_id: str
     host_ip: str
@@ -3970,6 +3998,9 @@ class UploadSessionStartRequest(BaseModel):
     preserve_folder_structure: bool = True
     verify_sha256: bool = True
     chunk_large_files: bool = True
+    folder_mode: Literal["contents", "bundle"] = "contents"
+    folder_name: str = Field(default="", max_length=255)
+    expected_files: List[UploadExpectedFile] = Field(default_factory=list, max_length=50000)
 
 
 class UploadSessionStartResponse(BaseModel):
@@ -3977,6 +4008,418 @@ class UploadSessionStartResponse(BaseModel):
     upload_id: str
     status: str
     meta: dict
+
+
+DIRECTORY_PARSE_AUTO_TYPE = "@auto"
+
+
+class DirectoryParseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    case_id: str = Field(min_length=1, max_length=64)
+    host_ip: str = Field(min_length=1, max_length=128)
+    parser_type: Optional[str] = Field(default=None, min_length=1, max_length=63)
+    source_path: str = Field(min_length=2, max_length=4095)
+
+
+async def _ensure_directory_parse_schema(db: aiosqlite.Connection) -> None:
+    # The host's dfir-parser service consumes this queue. These are deliberately
+    # separate from short web-worker jobs: a disk-image parse can take hours.
+    await db.execute("""
+        CREATE TABLE IF NOT EXISTS directory_parse_requests (
+          id TEXT PRIMARY KEY,
+          case_id TEXT NOT NULL,
+          host_ip TEXT NOT NULL,
+          parser_type TEXT NOT NULL,
+          source_path TEXT NOT NULL,
+          canonical_source_path TEXT,
+          status TEXT NOT NULL CHECK (
+            status IN ('queued','running','succeeded','failed','interrupted')
+          ),
+          created_at INTEGER NOT NULL,
+          created_by TEXT NOT NULL,
+          started_at INTEGER,
+          finished_at INTEGER,
+          output_path TEXT,
+          work_dir TEXT,
+          last_error TEXT NOT NULL DEFAULT '',
+          exit_code INTEGER,
+          source_device TEXT,
+          source_inode TEXT,
+          parser_config_json TEXT,
+          output_bytes INTEGER
+        )
+    """)
+    await db.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS uniq_directory_parse_active
+        ON directory_parse_requests(case_id, host_ip, parser_type, source_path)
+        WHERE status IN ('queued','running')
+    """)
+    await db.execute("""
+        CREATE INDEX IF NOT EXISTS idx_directory_parse_host
+        ON directory_parse_requests(case_id, host_ip, created_at)
+    """)
+
+
+def _directory_parse_component(value: str, name: str, maximum: int) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) > maximum
+        or not re.fullmatch(r"[A-Za-z0-9._:-]+", value)
+        or value in {".", ".."}
+    ):
+        raise HTTPException(status_code=400, detail=f"Invalid {name}")
+    return value
+
+
+@contextmanager
+def _open_evidence_path(value: str, *, directory: bool = False):
+    """Confine each lookup to the evidence root without following symlinks.
+
+    Open directory components by descriptor so renaming a parent to a symlink
+    during a browse cannot redirect the lookup outside the selected tree.
+    The native parser repeats this check in its own host namespace.
+    """
+    root = posixpath.normpath(EVIDENCE_ROOT)
+    if not root.startswith("/") or root == "/" or ".." in EVIDENCE_ROOT.split("/"):
+        raise HTTPException(status_code=503, detail="The server evidence root is not configured correctly")
+    try:
+        valid = (value.startswith("/") and len(value.encode("utf-8")) <= 4095
+                 and not any(ord(c) < 32 or ord(c) == 127 for c in value)
+                 and ".." not in value.split("/"))
+    except UnicodeError:
+        valid = False
+    path = "/" + posixpath.normpath(value).lstrip("/")
+    if not valid or not (path == root or path.startswith(root + "/")):
+        raise HTTPException(status_code=400, detail=f"Select a path inside {root}, without '..' components")
+    fd = -1
+    try:
+        fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        parts = path.strip("/").split("/")
+        for index, part in enumerate(parts):
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            if directory or index < len(parts) - 1:
+                flags |= os.O_DIRECTORY
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        info = os.fstat(fd)
+        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+            raise HTTPException(status_code=400, detail="Select a regular file or folder")
+        yield path, fd, info
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="This evidence path is not available. Check its mount and the API evidence bind mount.")
+    except PermissionError:
+        raise HTTPException(status_code=403, detail="The Recursive-IR service account cannot read this evidence path")
+    except OSError:
+        raise HTTPException(status_code=400, detail="The path is not accessible; symbolic links and special files cannot be selected")
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+@api_v1.get("/ingest/server-files")
+def server_evidence_browse(req: Request, path: str = "", offset: int = 0, stamp: str = ""):
+    _, _, resp = _require_admin_auth(req)
+    if resp:
+        return resp
+    # No recursive walk, file reads, or unbounded list allocation. Each request
+    # examines at most 10,001 immediate entries and returns at most 200.
+    page_size, scan_limit = 200, 10000
+    if offset < 0 or offset >= scan_limit or offset % page_size:
+        raise HTTPException(status_code=400, detail="Invalid directory page")
+    with _open_evidence_path(path or EVIDENCE_ROOT, directory=True) as (selected, fd, info):
+        version = f"{info.st_dev}:{info.st_ino}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+        if offset and stamp != version:
+            raise HTTPException(status_code=409, detail="This folder changed. Refresh its listing before continuing.")
+        entries = []
+        more = False
+        with os.scandir(fd) as listing:
+            for index, entry in enumerate(listing):
+                if index < offset:
+                    continue
+                if index >= offset + page_size:
+                    more = True
+                    break
+                try:
+                    entry.name.encode("utf-8")
+                    if any(ord(c) < 32 or ord(c) == 127 for c in entry.name):
+                        continue
+                    item = entry.stat(follow_symlinks=False)
+                except (OSError, UnicodeError):
+                    continue
+                kind = ("directory" if stat.S_ISDIR(item.st_mode) else
+                        "file" if stat.S_ISREG(item.st_mode) else
+                        "symlink" if stat.S_ISLNK(item.st_mode) else "special")
+                entries.append({"name": entry.name, "path": posixpath.join(selected, entry.name),
+                                "kind": kind, "size": item.st_size if kind == "file" else None})
+        entries.sort(key=lambda item: (item["kind"] != "directory", item["name"].casefold()))
+        root = posixpath.normpath(EVIDENCE_ROOT)
+        return {"ok": True, "root": root, "path": selected,
+                "parent": None if selected == root else posixpath.dirname(selected),
+                "entries": entries, "stamp": version,
+                "next_offset": offset + page_size if more and offset + page_size < scan_limit else None,
+                "truncated": more and offset + page_size >= scan_limit}
+
+
+@api_v1.post("/ingest/directories")
+async def directory_parse_submit(req: Request, body: DirectoryParseRequest):
+    # A server path grants access to host data through the parser account.
+    # Match the administrator permission already used for parser management.
+    _, user, resp = _require_admin_auth(req)
+    if resp:
+        return resp
+
+    case_id = _directory_parse_component(body.case_id, "case_id", 64)
+    host_ip = _directory_parse_component(body.host_ip, "host_ip", 128)
+    automatic = body.parser_type is None
+    parser_type = (DIRECTORY_PARSE_AUTO_TYPE if automatic else
+                   _directory_parse_component(body.parser_type, "parser_type", 63))
+    with _open_evidence_path(body.source_path) as (source_path, _, source_info):
+        if source_path == posixpath.normpath(EVIDENCE_ROOT):
+            raise HTTPException(status_code=400, detail="Select an evidence file or folder below the evidence root")
+
+    # Existing callers can still submit an explicit type. New UI requests omit
+    # it; the native runner uses the same classifier as the inbox watcher.
+    if not automatic:
+        parser = next(
+            (p for p in _load_parsers_from_yaml()["parsers"] if p["type"] == parser_type),
+            None,
+        )
+        if not parser or not parser["enabled"]:
+            raise HTTPException(status_code=400, detail="The configured parser is missing or disabled")
+        if stat.S_ISDIR(source_info.st_mode) and parser["route_mode"] != "bundle":
+            raise HTTPException(status_code=400, detail="The configured parser does not accept a whole folder")
+
+    request_id = uuid.uuid4().hex
+    async with aiosqlite.connect(DB_PATH, timeout=DB_TIMEOUT_SECONDS) as db:
+        try:
+            # Serialize with native claim/plan updates. An automatic request
+            # changes from @auto to its resolved type before execution, so its
+            # active-path check must cover both forms rather than rely only on
+            # the existing per-parser uniqueness index.
+            await db.execute("BEGIN IMMEDIATE")
+            cur = await db.execute(
+                """SELECT id,status FROM directory_parse_requests
+                   WHERE case_id=? AND host_ip=? AND source_path=?
+                     AND status IN ('queued','running')
+                     AND (?=1 OR parser_type=? OR parser_type=?)
+                   ORDER BY created_at,id LIMIT 1""",
+                (case_id, host_ip, source_path, int(automatic), parser_type, DIRECTORY_PARSE_AUTO_TYPE),
+            )
+            existing = await cur.fetchone()
+            if existing:
+                await db.rollback()
+                return {"ok": True, "request_id": existing[0], "status": existing[1], "deduplicated": True}
+            await db.execute(
+                """INSERT INTO directory_parse_requests
+                   (id,case_id,host_ip,parser_type,source_path,status,created_at,created_by,source_device,source_inode)
+                   VALUES (?,?,?,?,?,'queued',?,?,?,?)""",
+                (request_id, case_id, host_ip, parser_type, source_path, int(time.time()), user,
+                 str(source_info.st_dev), str(source_info.st_ino)),
+            )
+            await db.commit()
+        except aiosqlite.IntegrityError:
+            await db.rollback()
+            cur = await db.execute(
+                """SELECT id,status FROM directory_parse_requests
+                   WHERE case_id=? AND host_ip=? AND parser_type=? AND source_path=?
+                     AND status IN ('queued','running')""",
+                (case_id, host_ip, parser_type, source_path),
+            )
+            existing = await cur.fetchone()
+            if not existing:
+                raise
+            return {"ok": True, "request_id": existing[0], "status": existing[1], "deduplicated": True}
+
+    return {"ok": True, "request_id": request_id, "status": "queued", "deduplicated": False}
+
+
+@api_v1.get("/ingest/directories")
+async def directory_parse_list(req: Request, case_id: str, host_ip: str):
+    _, _, resp = _require_admin_auth(req)
+    if resp:
+        return resp
+    case_id = _directory_parse_component(case_id, "case_id", 64)
+    host_ip = _directory_parse_component(host_ip, "host_ip", 128)
+    async with aiosqlite.connect(DB_PATH, timeout=DB_TIMEOUT_SECONDS) as db:
+        db.row_factory = aiosqlite.Row
+        cur = await db.execute(
+            """SELECT id,case_id,host_ip,parser_type,source_path,canonical_source_path,
+                      status,created_at,created_by,started_at,finished_at,output_path,
+                      work_dir,last_error,exit_code,output_bytes
+               FROM directory_parse_requests WHERE case_id=? AND host_ip=?
+               ORDER BY created_at DESC, rowid DESC LIMIT 100""",
+            (case_id, host_ip),
+        )
+        rows = [dict(row) for row in await cur.fetchall()]
+    return {"ok": True, "requests": rows}
+
+
+@api_v1.delete("/ingest/directories/{request_id}")
+async def directory_parse_cancel(request_id: str, req: Request):
+    _, _, resp = _require_admin_auth(req)
+    if resp:
+        return resp
+    if not re.fullmatch(r"[a-f0-9]{32}", request_id):
+        raise HTTPException(status_code=400, detail="Invalid directory request ID")
+    # Cancellation is only for a request that has not started. No filesystem
+    # action is performed here and no source or result files are deleted.
+    async with aiosqlite.connect(DB_PATH, timeout=DB_TIMEOUT_SECONDS) as db:
+        cur = await db.execute(
+            """UPDATE directory_parse_requests
+               SET status='interrupted',finished_at=?,last_error='Cancelled before parsing started'
+               WHERE id=? AND status='queued'""",
+            (int(time.time()), request_id),
+        )
+        await db.commit()
+        if cur.rowcount != 1:
+            raise HTTPException(status_code=409, detail="Only queued requests can be cancelled")
+    return {"ok": True, "request_id": request_id}
+
+
+# Source rows are separate from request history: rerunning a parser updates one
+# visible artefact instead of creating another copy of its path in the table.
+# Metadata reads are bounded and cached. They never read file contents or
+# follow links, and never write to the evidence tree or request database.
+_DIRECTORY_SIZE_ENTRY_LIMIT = 5000
+_DIRECTORY_SIZE_SECONDS = 0.25
+_DIRECTORY_METADATA_TTL = 60.0
+_directory_metadata_cache: dict = {}
+
+
+def _directory_source_metadata(path: str) -> dict:
+    result = {"source_kind": None, "source_size_bytes": None,
+              "source_size_complete": False, "source_available": False,
+              "source_size_note": "Source is currently unavailable"}
+    try:
+        with _open_evidence_path(path) as (_, fd, info):
+            result["source_available"] = True
+            if stat.S_ISREG(info.st_mode):
+                result.update(source_kind="file", source_size_bytes=info.st_size,
+                              source_size_complete=True, source_size_note="Current source file size")
+                return result
+            result["source_kind"] = "directory"
+            total, examined, complete = 0, 0, True
+            deadline = time.monotonic() + _DIRECTORY_SIZE_SECONDS
+
+            def visit(directory_fd: int, depth: int) -> bool:
+                nonlocal total, examined, complete
+                try:
+                    with os.scandir(directory_fd) as entries:
+                        for entry in entries:
+                            if examined >= _DIRECTORY_SIZE_ENTRY_LIMIT or time.monotonic() >= deadline:
+                                complete = False
+                                return False
+                            examined += 1
+                            try:
+                                item = entry.stat(follow_symlinks=False)
+                                if stat.S_ISREG(item.st_mode):
+                                    total += item.st_size
+                                elif stat.S_ISDIR(item.st_mode):
+                                    if depth >= 32:
+                                        complete = False
+                                        continue
+                                    child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY |
+                                                    os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory_fd)
+                                    try:
+                                        if not visit(child, depth + 1):
+                                            return False
+                                    finally:
+                                        os.close(child)
+                                else:
+                                    # Linked/special entries are not measured as target data.
+                                    complete = False
+                            except OSError:
+                                complete = False
+                except OSError:
+                    complete = False
+                return True
+
+            visit(fd, 0)
+            result.update(source_size_bytes=total, source_size_complete=complete,
+                          source_size_note=("Total size of the folder's regular files; file contents were not read"
+                                            if complete else
+                                            "Partial folder total: the metadata scan was limited or some entries could not be measured; symbolic links are not followed"))
+    except HTTPException as exc:
+        result["source_size_note"] = str(exc.detail)
+    return result
+
+
+async def _directory_cached_metadata(source: dict, *, refresh: bool = False) -> dict:
+    key = (DB_PATH, EVIDENCE_ROOT, source["case_id"], source["host_ip"],
+           source["source_key"], source["id"])
+    now = time.monotonic()
+    cached = _directory_metadata_cache.get(key)
+    if not refresh and cached and now < cached[0]:
+        return dict(cached[1])
+    metadata = await asyncio.to_thread(_directory_source_metadata, source["source_key"])
+    if not metadata["source_available"] and cached and cached[1].get("source_size_bytes") is not None:
+        metadata.update(source_kind=cached[1]["source_kind"],
+                        source_size_bytes=cached[1]["source_size_bytes"],
+                        source_size_complete=cached[1]["source_size_complete"],
+                        source_size_note="Source currently unavailable; showing its last measured size")
+    if len(_directory_metadata_cache) >= 2048:
+        # Insertion order gives a bounded cache without a per-source background job.
+        _directory_metadata_cache.pop(next(iter(_directory_metadata_cache)))
+    _directory_metadata_cache[key] = (time.monotonic() + _DIRECTORY_METADATA_TTL, dict(metadata))
+    return metadata
+
+
+@api_v1.get("/ingest/directory-sources")
+async def directory_source_list(req: Request, case_id: str, host_ip: str, offset: int = 0, refresh: bool = False):
+    _, _, resp = _require_admin_auth(req)
+    if resp:
+        return resp
+    case_id = _directory_parse_component(case_id, "case_id", 64)
+    host_ip = _directory_parse_component(host_ip, "host_ip", 128)
+    page_size = 200
+    if offset < 0 or offset % page_size:
+        raise HTTPException(status_code=400, detail="Invalid source page")
+    async with aiosqlite.connect(DB_PATH, timeout=DB_TIMEOUT_SECONDS) as db:
+        db.row_factory = aiosqlite.Row
+        columns = await (await db.execute("PRAGMA table_info(directory_parse_requests)")).fetchall()
+        ready = "reparse_ready" if any(row["name"] == "reparse_ready" for row in columns) else "1"
+        cur = await db.execute(
+            f"""WITH history AS (
+                  SELECT rowid AS sequence, *, {ready} AS source_reparse_ready,
+                         COALESCE(NULLIF(canonical_source_path,''),source_path) AS source_key
+                  FROM directory_parse_requests WHERE case_id=? AND host_ip=?
+                ), ranked AS (
+                  SELECT *,
+                    ROW_NUMBER() OVER (PARTITION BY source_key ORDER BY
+                      CASE status WHEN 'running' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+                      sequence DESC) AS source_rank,
+                    COUNT(*) OVER (PARTITION BY source_key) AS attempt_count,
+                    MIN(created_at) OVER (PARTITION BY source_key) AS first_seen_at,
+                    MAX(MAX(created_at,COALESCE(started_at,0),COALESCE(finished_at,0)))
+                      OVER (PARTITION BY source_key) AS last_seen_at,
+                    MAX(CASE WHEN status='succeeded' THEN finished_at END)
+                      OVER (PARTITION BY source_key) AS parsed_at
+                  FROM history
+                )
+                SELECT id,case_id,host_ip,parser_type,source_path,canonical_source_path,
+                       source_key,status,created_at,started_at,finished_at,output_path,
+                       work_dir,last_error,exit_code,output_bytes,attempt_count,
+                       first_seen_at,last_seen_at,parsed_at,source_reparse_ready AS reparse_ready
+                FROM ranked WHERE source_rank=1
+                ORDER BY last_seen_at DESC,source_key LIMIT ? OFFSET ?""",
+            (case_id, host_ip, page_size + 1, offset),
+        )
+        sources = [dict(row) for row in await cur.fetchall()]
+    more = len(sources) > page_size
+    sources = sources[:page_size]
+    # The metadata work runs outside the SQLite read and outside the async
+    # event loop; at most four bounded scans run for this response at once.
+    semaphore = asyncio.Semaphore(4)
+
+    async def enrich(source: dict):
+        async with semaphore:
+            source.update(await _directory_cached_metadata(source, refresh=refresh))
+
+    await asyncio.gather(*(enrich(source) for source in sources))
+    return {"ok": True, "sources": sources, "next_offset": offset + page_size if more else None}
+
 
 def _build_search_must_query(ioc_value: str, *, mode: str, smart: str) -> Tuple[Optional[dict], Optional[str]]:
     """
@@ -4247,11 +4690,15 @@ async def cases_new_submit(req: Request, body: CaseNewRequest):
     payload_json = json.dumps(
         {
             "org_name": body.org_name,
+            "organization_country": body.organization_country,
+            "organization_state": body.organization_state,
+            "organization_city": body.organization_city,
             "title": body.title,
-            "description": body.description,
+            "incident_context": body.incident_context,
             "timezones": body.timezones,
         },
         separators=(",", ":"),
+        ensure_ascii=False,
     )
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -4276,10 +4723,16 @@ async def cases_update_submit(req: Request, body: CaseUpdateRequest):
     payload = {"case_id": body.case_id}
     if body.org_name is not None:
         payload["org_name"] = body.org_name
+    if body.organization_country is not None:
+        payload["organization_country"] = body.organization_country
+    if body.organization_state is not None:
+        payload["organization_state"] = body.organization_state
+    if body.organization_city is not None:
+        payload["organization_city"] = body.organization_city
     if body.title is not None:
         payload["title"] = body.title
-    if body.description is not None:
-        payload["description"] = body.description
+    if body.incident_context is not None:
+        payload["incident_context"] = body.incident_context
     if body.timezones is not None:
         payload["timezones"] = body.timezones
 
@@ -4287,7 +4740,7 @@ async def cases_update_submit(req: Request, body: CaseUpdateRequest):
     created_by = user
     status = "queued"
     action = "case_update"
-    payload_json = json.dumps(payload, separators=(",", ":"))
+    payload_json = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
@@ -6887,6 +7340,42 @@ async def api_upload_session_start(
     if selection_mode not in {"files", "folder", "mixed"}:
         raise HTTPException(status_code=400, detail="selection_mode must be one of: files, folder, mixed")
 
+    _directory_parse_component(case_id, "case_id", 64)
+    _directory_parse_component(host_ip, "host_ip", 128)
+    expected_files = []
+    if payload.folder_mode == "bundle":
+        folder = payload.folder_name
+        if (selection_mode != "folder" or not folder or folder.startswith(".") or "/" in folder
+            or "\\" in folder or len(folder.encode("utf-8")) > 255
+            or any(ord(c) < 32 or ord(c) == 127 for c in folder) or not payload.expected_files):
+            raise HTTPException(status_code=400, detail="Select one non-empty folder for a bundle upload")
+        seen = set()
+        for item in payload.expected_files:
+            path = item.relative_path
+            if (not path.startswith(folder + "/") or "\\" in path or any(p in {"", ".", ".."} for p in path.split("/"))
+                or any(ord(c) < 32 or ord(c) == 127 for c in path) or len(path.encode("utf-8")) > 4095 or path in seen):
+                raise HTTPException(status_code=400, detail="Bundle paths must be unique and belong to the selected folder")
+            seen.add(path)
+            expected_files.append(item.model_dump())
+    elif payload.folder_name or payload.expected_files:
+        raise HTTPException(status_code=400, detail="Folder metadata is only used for whole-folder uploads")
+
+    # Resume a folder only as the same complete selection. A single resumable
+    # file must not silently switch the rest of a bundle to another session.
+    if payload.folder_mode == "bundle" and os.path.isdir(UPLOADS_ROOT):
+        wanted = sorted(expected_files, key=lambda item: item["relative_path"])
+        for previous_id in sorted(os.listdir(UPLOADS_ROOT), reverse=True):
+            try:
+                previous = _load_upload_session_meta(previous_id)
+            except (OSError, ValueError):
+                continue
+            if (previous.get("created_by") == user and previous.get("case_id") == case_id
+                and previous.get("host_ip") == host_ip and previous.get("folder_mode") == "bundle"
+                and previous.get("folder_name") == payload.folder_name
+                and previous.get("status") in {"pending", "uploading", "staged"}
+                and sorted(previous.get("expected_files", []), key=lambda item: item["relative_path"]) == wanted):
+                return UploadSessionStartResponse(ok=True, upload_id=previous_id, status=previous["status"], meta=previous)
+
     try:
         meta = _create_upload_session_meta(
             case_id=case_id,
@@ -6896,6 +7385,9 @@ async def api_upload_session_start(
             preserve_folder_structure=payload.preserve_folder_structure,
             verify_sha256=payload.verify_sha256,
             chunk_large_files=payload.chunk_large_files,
+            folder_mode=payload.folder_mode,
+            folder_name=payload.folder_name,
+            expected_files=expected_files,
         )
     except FileExistsError:
         raise HTTPException(status_code=409, detail="Upload session already exists")
@@ -6993,6 +7485,30 @@ async def api_upload_session_finalize(
     if meta.get("created_by") != user:
         raise HTTPException(status_code=403, detail="Upload session does not belong to the current user")
 
+    # A browser may lose the response after the finalize job was committed.
+    # Reuse that job for both folders and loose files; publishing a completed
+    # session again would duplicate work when a later group is retried.
+    finalize_payload = json.dumps({"upload_id": upload_id}, separators=(",", ":"))
+    async with aiosqlite.connect(DB_PATH, timeout=DB_TIMEOUT_SECONDS) as db:
+        cursor = await db.execute(
+            "SELECT id FROM jobs WHERE action='upload_finalize' AND created_by=? AND payload_json=? ORDER BY id DESC LIMIT 1",
+            (user, finalize_payload),
+        )
+        previous_job = await cursor.fetchone()
+    if previous_job:
+        return {"ok": True, "job_id": previous_job[0]}
+
+    if meta.get("folder_mode") == "bundle" and meta.get("status") == "finalizing":
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute("SELECT id FROM jobs WHERE id=? AND action='upload_finalize' AND payload_json=?",
+                (meta.get("finalize_job_id", 0), json.dumps({"upload_id": upload_id}, separators=(",", ":"))))
+            existing_job = await cursor.fetchone()
+        if existing_job:
+            return {"ok": True, "job_id": existing_job[0]}
+        # Another caller may still be committing the job. Retain the complete
+        # upload rather than starting a second publisher on ambiguous state.
+        raise HTTPException(status_code=409, detail="This folder is being finalized; refresh its job status before retrying")
+
     status = (meta.get("status") or "").strip().lower()
     if status not in {"uploading", "staged"}:
         raise HTTPException(status_code=409, detail=f"Upload session is not finalizable in status '{status}'")
@@ -7000,6 +7516,21 @@ async def api_upload_session_finalize(
     items = meta.get("items") or []
     if not items:
         raise HTTPException(status_code=400, detail="Upload session has no staged items")
+
+    if meta.get("folder_mode") == "bundle":
+        expected = meta.get("expected_files", [])
+        present = {item.get("relative_path") for item in items}
+        if not expected or present != {item["relative_path"] for item in expected}:
+            raise HTTPException(status_code=409, detail="The complete selected folder must finish uploading before it can be sent to the inbox")
+        base = _upload_session_assembled_dir(upload_id)
+        for item in expected:
+            path = os.path.join(base, item["relative_path"])
+            try:
+                info = os.stat(path, follow_symlinks=False)
+            except OSError:
+                raise HTTPException(status_code=409, detail="A bundle file is not fully assembled")
+            if not stat.S_ISREG(info.st_mode) or info.st_size != item["size_bytes"]:
+                raise HTTPException(status_code=409, detail="A bundle file is missing or has an unexpected size")
 
     created_at = int(time.time())
     created_by = user
@@ -7013,7 +7544,7 @@ async def api_upload_session_finalize(
     )
 
     try:
-        meta["status"] = "staged"
+        meta["status"] = "finalizing" if meta.get("folder_mode") == "bundle" else "staged"
         meta["error"] = ""
         _save_upload_session_meta(upload_id, meta)
 
@@ -7025,8 +7556,13 @@ async def api_upload_session_finalize(
                 """,
                 (created_at, created_by, job_status, action, payload_json),
             )
-            await db.commit()
             job_id = cur.lastrowid
+            if meta.get("folder_mode") == "bundle":
+                meta["finalize_job_id"] = job_id
+                _save_upload_session_meta(upload_id, meta)
+            # Expose the job to the worker only after its complete metadata is
+            # stored. The API must never overwrite the worker's final status.
+            await db.commit()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to enqueue upload finalize job: {e}")
 
@@ -7133,6 +7669,8 @@ async def api_upload_list_incomplete_items(
             except Exception:
                 continue
 
+            if meta.get("folder_mode") == "bundle":
+                continue  # A bundle is resumed by reselecting its complete folder.
             if meta.get("created_by") != user:
                 continue
             if str(meta.get("case_id") or "").strip() != case_id:
@@ -7268,6 +7806,11 @@ async def api_upload_find_resumable_item(
             except Exception:
                 continue
 
+            requested_session = str(payload.get("upload_id") or "")
+            if requested_session and upload_id != requested_session:
+                continue
+            if meta.get("folder_mode") == "bundle" and not requested_session:
+                continue
             if meta.get("created_by") != user:
                 continue
             if str(meta.get("case_id") or "").strip() != case_id:

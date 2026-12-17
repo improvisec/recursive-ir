@@ -1,9 +1,10 @@
 {
-  "index_patterns": ["csvjson-*"] ,
+  "index_patterns": ["csvjson-*"],
   "priority": 500,
   "composed_of": ["recursive-ir-component", "enrichment-component"],
   "template": {
     "settings": {
+      "index.mapping.total_fields.limit": 4000,
       "index.query.default_field": ["event.blob_preview.*"],
       "analysis": {
         "char_filter": {

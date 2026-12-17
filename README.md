@@ -12,8 +12,6 @@ The platform offers full control over data being analysed with facilities to res
 
 Artefacts can be reloaded or re-parsed and reloaded easily enabling users to perform modifications such as adding enrichments or mutating fields if needed, a feature which isn't commonly available in traditional SIEMs. 
 
-Incident responders can use more than 2200 Sigma rules that ship with OpenSearch's Security Analytics plugin to perform quick triaging of the most common log types. Recursive-IR offers a convenient interface to enable the creation of Security Analytics detectors by automatically matching fields used in detector rules into those that are present in the ingested data using calculated confidence scores. Once a Security Analytics Detector is created, Recursive-IR performs a complete scan of ingested data to identify potential threats.
-
 # Table of Contents
 * [1. Introduction](#introduction)
 * [2. Features](#features)
@@ -36,7 +34,6 @@ Incident responders can use more than 2200 Sigma rules that ship with OpenSearch
     * [4.15 Adding Geo-location Information](#geo-enriching)
     * [4.16 Pivoting From an Event](#pivoting-event)
     * [4.17 The Investigation Pivot Tree](#pivot-tree)
-    * [4.18 Security Analytics Detector](#detector)
 * [5. Directory Layout](#directory-layout)
 * [6. Systemd Units](#systemd-units)
 * [7. Troubleshooting](#troubleshooting)
@@ -81,11 +78,10 @@ Incident responders can use more than 2200 Sigma rules that ship with OpenSearch
 * Intuitive user interface for event enrichments, marking indicators of compromise, and pivoting during artefacts analysis. All searches performed are automatically saved in a "pivot tree".
 * Enrich each event with geo-location information. Recursive-IR uses its own MMDB-format IP Geolocation database generated from ipverse data at https://github.com/ipverse.
 
-## 2.6 Threat Detection and Triage Using Sigma Rules 
+## 2.6 Sigma Rules Support
 
-* Interface to allow easier mapping of fields for use in Security Analytics detector creation 
-* Performs full historical scan of ingested artefacts
-* Security Analytics findings are viewable in Discover app along with other ingested artefacts as part of the super timeline.
+* Built-in support for sigma detection rules. Users can use Security Analytics plugin of OpenSearch Dashboards which comes with a number of detection rules for different source types, and create or import custom rules.
+
 
 ---
 <a id="quickstart"></a>
@@ -229,7 +225,7 @@ The first step in using the platform is adding new parser definitions. By defaul
 
 <img src="assets/images/sample_parsers.png" width="40%"/>
 
-Patterns specified for each parser entry are used to determine if the dropped artefacts or artefact folders will be processed by the corresponding parser program. This allows processing the same artefact using multiple parsers such as evtx_dump and hayabusa for parsing .evtx files. 
+Patterns specified for each parser entry are used to determine if the dropped artefacts or artefact folders will be processed by the corresponding parser binary. This allows processing the same artefact using multiple parsers such as evtx_dump and hayabusa for parsing .evtx files. 
 
 For example, the dissect framework uses a separate program called rdump to parse the output of target-query command and produce json files. By creating a script wrapper as shown below, one can combine target-query and rdump into a single executable that can be configured in the parser definition for parsing .evtx artefacts from a given raw artefact source. Note that the dissect python scripts used here were installed in "recursive" user's .venv folder. Recursive-IR doesn't normally ship with parser programs (except for a few Apache 2.0-licensed ones). Users should bring their own parsers into the platform.
 
@@ -532,7 +528,7 @@ For resolving mapping conflicts, 'Reset indexed data and templates" should suffi
 <a id="reloading-artefacts"></a>
 ## 4.12 Reloading Case Artefacts
 
-As mentioned in the introduction, users have full control over the data being ingested. This includes reloading already ingested case artefacts. For example, if one wants to change the field name SrcIpAddress to source.ip to enrich the events with geolocation information, this can be done within the Fields Mappings page as shown previously. To apply the changes, the case artefacts must be reloaded. Users can select specific source types to reload within a case.  Access the reload panel from within the Case Management page via the target case's reload button as shown below:
+As mentioned in the introduction, users have full control over the data being ingested. This includes reloading already ingested case artefacts. For example, if one wants to change the field name SrcIpAddress to source.ip to enrich the events with geolocation information, this can be done within the Fields Mappings page as shown previously. To apply the changes, the case artefacts must be reloaded. Access the reload panel from within the Case Management page via the target case's reload button as shown below:
 
 <img src="assets/images/case_reload.png"/>
 
@@ -675,51 +671,6 @@ Hovering over to the left edge of the UI will bring out the Investigation tree. 
 
 
 ---
-<a id="detector"></a>
-## 4.18 Security Analytics Detector
-
-Security Analytics is an OpenSearch/OpenSearch Dashboard plugin that ships with a number of Sigma rules that can be used to detect security threats from the ingested events. The plugin converts these sigma rules (grouped into specific log types) into OpenSearch queries and a periodic search is performed on the indexed data. Once a matching event is found, a finding is generated and a configured alert can be triggered. 
-
-Creating a detector involves selecting the log type such as "Microsoft Windows" that matches the artefacts that were ingested, and mapping the fields used in the sigma rules associated with the log type into those found in the ingested artefacts. This is a tedious process at present since each field has to be mapped one by one unless the field used in the rules are already present in the indexed data.
-
-
-<img src="assets/images/osd-field-mappings.png"/>
-
-
-With Recursive-IR, fields are automatically matched using various scoring algorithms. The Homepage dashboard displays the Detector Field Mapping widget that shows which log type was matched to an existing source type, how many unique fields were actually used in all the rules, how many were confidently matched, how many were mapped so far, and how many remains unmapped including those were the corresponding rules were disabled.
-
-<img src="assets/images/detector-field-mapping.png" width="60%" />
-
-Clicking the View Details button in the widget or the Detectors button on the left panel menu will open up the Security Analytics Detector Configuration page where the source type can be selected and field mappings can be inspected and configured.
-
-<img src="assets/images/sa-field-mappings.png" />
-
-Those matched with high confidence can then be mapped with a click of a button ("Accept All"), while those with lower confidence can be reviewed manually with the ability to inspect the actual field values before accepting a chosen mapping. 
-
-<img src="assets/images/sa-field-review.png"/>
-
-Fields can either be mapped to another field such as winlog.channel mapped into Event.EventData.Channel (which creates an alias under the hood), or the latter can be copied into the former which essentially creates a new field (i.e., winlog.channel) in the ingested events. In the screenshot above, the destination.port field can be created so it matches that exact field used in the rules by selecting and coalescing (using the copy button) both Event.EventData.DestinationPort and Event.EventData.DestPort. Events already ingested have to be reloaded (using case artefacts reload) in order for the new field to appear in the ingested data. 
-
-Those without any matching fields or matched but with low confidence can be resolved by completely disabling the rules that depend on them either individually or with a click of a button ("Disable All Rules").
-
-<img src="assets/images/sa-disable-rules.png"/>
-
-
-Once the detector is created, reloading the case artefacts will trigger a full scan and the resulting findings will be viewable under the security-analytics-findings-* data view in Discover app. Selecting "all-json" data view will line the findings up along with the original events that triggered the findings so they can be inspected side by side.
-
-
-<img src="assets/images/sa-findings.png"/>
-
-
-A sigma rule that triggered a finding can be inspected using the "View Sigma rule" link in the rules.id field of an event.
-
-<img src="assets/images/view-sigma-rule.png"/>
-
-Each sigma rule is shown along with the converted OpenSearch query which allows users to determine if the finding is true or false positive based on the rule's logic.
-
-<img src="assets/images/sigma-to-opensearch.png"/>
-
----
 <a id="directory-layout"></a>
 # 5. 📁 Directory Layout
 
@@ -788,7 +739,10 @@ External access is handled by nginx (accessible via OSD_HOST_LAN).
 | `/etc/recursive-ir/filebeat` | Filebeat input configuration files |
 | `/etc/recursive-ir/logstash` | Logstash pipeline configuration files |
 | `/var/log/recursive-ir/cases/` | Main artefacts storage (raw + jsonl-converted |
-| `/var/lib/recursive-ir/` | Jobs database |
+| `/var/lib/recursive-ir/jobs` | Jobs database |
+| `/var/lib/recursive-ir/web/uploads` | Web uploads staging directory |
+| `/var/lib/recursive-ir/web/parser-work` | Parsers staging directory |
+| `/mnt/recursive-ir/` | Server-side Artefacts (files or a folder in this location can be parsed directly rather than uploading them to the server   |
 
 ---
 
@@ -860,12 +814,6 @@ and routes them into:
 
 ```
 /var/log/recursive-ir/cases/<case_id>/enrichments/data.mdb
-```
-
-- dfir-detector - Runs periodically to see if there are any Security Analytics findings that need to be projected into OpenSearch. Findings are enriched with details such as case_id and links to rule viewer and associated events before being written locally for ingestion. 
-
-```
-/var/log/recursive-ir/cases/<case_id>/security-analytics-findings/<log_type>/<detector_id>
 ```
 
 - dfir-worker - Constaintly monitors the database for new jobs submitted via the API through the Web UI.

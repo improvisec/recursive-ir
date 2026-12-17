@@ -25,6 +25,14 @@ services:
         bind:
           create_host_path: false
 
+      # Mount evidence below this root before starting/recreating the API.
+      - type: bind
+        source: /mnt/recursive-ir
+        target: /mnt/recursive-ir
+        read_only: true
+        bind:
+          create_host_path: false
+
       - type: bind
         source: /etc/recursive-ir/certs/opensearch
         target: /etc/recursive-ir/certs/opensearch

@@ -129,6 +129,14 @@ if [[ -z "${OPENSEARCH_INITIAL_ADMIN_PASSWORD}" ]]; then
   exit 1
 fi
 
+# Create the server evidence root before starting the web stack.
+if [[ -L /mnt/recursive-ir ]]; then
+  echo "ERROR: /mnt/recursive-ir must be a real directory, not a symlink." >&2
+  exit 1
+fi
+mkdir -p -m 0755 /mnt/recursive-ir || exit 1
+
+
 section "Install base dependencies (fresh Ubuntu safe)"
 apt-get update
 apt-get install -y \
@@ -357,7 +365,7 @@ if "${LS_PLUGIN_BIN}" list --verbose 2>/tmp/ri-logstash-plugin-list.err | grep -
   echo "logstash-output-opensearch already installed"
 else
   echo "Installing logstash-output-opensearch..."
-  if ! "${LS_PLUGIN_BIN}" install logstash-output-opensearch; then
+  if ! LS_JAVA_OPTS="-Xms4g -Xmx4g" "${LS_PLUGIN_BIN}" install logstash-output-opensearch; then
     echo "ERROR: failed to install logstash-output-opensearch"
     exit 1
   fi

@@ -39,7 +39,7 @@ types:
     enabled: false
     patterns: ["winevt"]
     bin: /home/recursive/hayabusa/target/release/hayabusa
-    args: ["json-timeline", "-c", "/home/recursive/hayabusa/rules/config/", "-r", "/home/recursive/hayabusa/rules/", "-w", "-Q", "-q", "-N", "-A", "-L", "-C", "-o", "{out}", "-d", "{in}"]
+    args: ["dfir-timeline", "-c", "/home/recursive/hayabusa/rules/config/", "-r", "/home/recursive/hayabusa/rules/", "-t", "jsonl", "-w", "-Q", "-q", "-N", "-A", "-C", "-o", "{out}", "-d", "{in}"]
     route_mode: bundle
     inherit_type: false
     expand_archives: top
@@ -115,3 +115,13 @@ types:
     expand_archives: top
     timezone: UTC
     id: 110
+  iis:
+    enabled: false
+    patterns: ["*.log"]
+    bin: dfir_iis.py
+    args: ["{in}", "{out}"]
+    route_mode: walk
+    inherit_type: false
+    expand_archives: top
+    timezone: UTC
+    id: 111
