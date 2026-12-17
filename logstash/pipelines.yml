@@ -3,7 +3,6 @@
 # Licensed under the Recursive-IR License
 #
 # This file may be modified or extended by Recursive-IR.
-
 # ------------------------------------------------------------------
 # Recursive-IR configuration file
 # Copyright (c) 2026 Mark Jayson Alvarez
@@ -43,4 +42,5 @@
   path.config: /etc/recursive-ir/logstash/pipelines/109-csvjson.conf
 - pipeline.id: csv-headerlessjson
   path.config: /etc/recursive-ir/logstash/pipelines/110-csv-headerlessjson.conf
-
+- pipeline.id: iisjson
+  path.config: /etc/recursive-ir/logstash/pipelines/111-iisjson.conf

@@ -1,7 +1,6 @@
 global:
   default_columns:
     - source_type
-
 types:
   evtxjson:
     default_columns:
@@ -29,4 +28,3 @@ types:
     default_columns:
   iisjson:
     default_columns:
-
