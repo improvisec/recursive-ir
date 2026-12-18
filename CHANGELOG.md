@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-12-19
+
+Archive ingestion:
+- Expand supported archives encountered during uploaded-folder walks and
+  route their extracted contents while preserving folder and nested paths.
+- Reuse guarded extraction and prevent failed or deferred archives from
+  falling through to ordinary file moves.
+- Record nested archive origins in inbox staging for restart recovery,
+  protect parent folders while jobs are pending, and handle publication
+  collisions without overwriting evidence.
+- Preserve existing bundle routing, original archive retention, and
+  recovery support for earlier staging formats.
+- Prevent repeated expansion of deliberately retained inner archives.
+- Keep folder-routing dry runs read-only and report extracted, deferred,
+  failed, and moved items accurately in watcher statistics.
+- Include the nested archive member name in extraction failure messages.
+
+ZIP64 compatibility:
+- Support validated single-volume ZIP64 archives whose locator reports
+  zero total disks by normalizing only the reader's in-memory view.
+- Preserve source ZIP bytes, CRC validation, metadata consistency checks,
+  and existing extraction capacity and path protections.
+
+Detector Field Mapping:
+- Continue readiness assessment when a source-specific template is
+  missing, reporting skipped sources and explicit partial results.
+- Treat a matching missing detector index or alias as absent mapping
+  state during readiness assessment.
+- Preserve strict handling of authentication, unrelated HTTP, transport,
+  malformed-response, permission, and shared-template failures.
+- Handle empty source inventories and clean up partial readiness results.
+
+Server evidence browser:
+- Render the browser dialog through a portal with a scrollable body and
+  a persistent Use this folder action.
+- Clear stale listings during navigation and pagination, and disable
+  folder selection while loading, on error, or at the evidence root.
+
 ## 2026-12-18
 
 ### v0.10.6
