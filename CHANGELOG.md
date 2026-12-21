@@ -1,6 +1,36 @@
 # Changelog
 
+## 2026-12-21
+
+### v0.10.8
+
+Parser execution:
+
+- Allow bundle and walk parsers to process the same stored evidence,
+  e.g., "winevt" folder can be parsed by both hayabusa as a directory
+  and evtx parser as individual log files when both parser config
+  entries are enabled.
+- Continue discovering individual files inside bundles when the bundle
+  output is already current or the bundle parser is disabled.
+- Respect enabled and routing-mode settings even when they appear after
+  patterns in the parser configuration.
+- Improve large scans by reusing routing hints instead of loading them
+  separately for every file.
+- Skip internal staging directories and avoid following symbolic links
+  during raw artefact scans.
+
+Artefact manifests:
+
+- Improve routing performance for large evidence collections by appending
+  new records instead of rewriting the entire manifest for every file.
+- Preserve existing hashes and original ingestion and first-seen
+  timestamps when updating last-seen metadata.
+- Improve concurrent-writer locking, filename handling, JSON escaping,
+  and handling of manifest write failures.
+
 ## 2026-12-19
+
+### v0.10.7
 
 Archive ingestion:
 - Expand supported archives encountered during uploaded-folder walks and
